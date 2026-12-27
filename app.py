@@ -541,7 +541,7 @@ def normalize_relation(rel: str) -> str:
     if lower in RELATION_ALIASES:
         return RELATION_ALIASES[lower]
     # Prefix match catches "(Jija)", "(Bhabhi)" etc. appended to canonical
-    for canonical in RELATION_GEN:
+    for canonical in sorted(RELATION_GEN, key=len, reverse=True):
         if lower.startswith(canonical.lower()):
             return canonical
     return rel_stripped
@@ -649,6 +649,8 @@ def get_inverse_relation(relation: str, target_gender: str = "") -> str:
     gender = (target_gender or "").lower()
 
     GENDER_REFINE = {
+        "Stepbrother": {"female": "Stepsister", "f": "Stepsister"},
+        "Stepsister": {"male": "Stepbrother", "m": "Stepbrother"},
         "Son":              {"female": "Daughter",        "f": "Daughter"},
         "Stepson":          {"female": "Stepdaughter",    "f": "Stepdaughter"},
         "Grandson":         {"female": "Granddaughter",   "f": "Granddaughter"},
@@ -670,7 +672,7 @@ def get_inverse_relation(relation: str, target_gender: str = "") -> str:
 
     if inv in GENDER_REFINE:
         for key, refined in GENDER_REFINE[inv].items():
-            if key in gender:
+            if key == gender.strip():
                 return refined
 
     return inv
@@ -2403,20 +2405,9 @@ def _build_family_graph(uid, max_hops=5):
     """
     root_id = int(uid)
 
-    spouse_rels = {
-        "Husband", "Wife", "Partner",
-        "Paternal Uncle's Wife", "Paternal Aunt's Husband",
-        "Maternal Uncle's Wife", "Maternal Aunt's Husband",
-        "Brother's Wife", "Nephew's Wife", "Niece's Husband",
-    }
-    child_rels = {"Son", "Daughter", "Stepson", "Stepdaughter",
-                  "Grandson", "Granddaughter", "Great-grandson", "Great-granddaughter"}
-    parent_rels = {"Father", "Mother", "Stepfather", "Stepmother",
-                   "Paternal Grandfather", "Paternal Grandmother",
-                   "Maternal Grandfather", "Maternal Grandmother",
-                   "Great-grandfather", "Great-grandmother",
-                   "Paternal Great-grandfather", "Paternal Great-grandmother",
-                   "Maternal Great-grandfather", "Maternal Great-grandmother"}
+    spouse_rels = {"Husband", "Wife", "Partner"}
+    child_rels = {"Son", "Daughter", "Stepson", "Stepdaughter"}
+    parent_rels = {"Father", "Mother", "Stepfather", "Stepmother"}
 
     people = {}
     raw_edges = []
@@ -2426,7 +2417,7 @@ def _build_family_graph(uid, max_hops=5):
 
     # Expand only through actual family_links records. No relation-name
     # buckets are used to invent edges.
-    for _ in range(max_hops + 1):
+    for _ in range(max_hops):
         frontier = frontier - seen_owners
         if not frontier:
             break
@@ -2444,17 +2435,17 @@ def _build_family_graph(uid, max_hops=5):
             FROM family_links fl
             LEFT JOIN users u ON u.id = fl.member_id
             WHERE fl.user_id = ANY(%s)
-              AND fl.member_id IS NOT NULL
+              AND (fl.member_id IS NOT NULL OR fl.user_id = %s)
+            ORDER BY fl.id
             """,
-            (list(frontier),)
+            (list(frontier), root_id)
         )
         seen_owners.update(frontier)
 
         next_frontier = set()
         for row in rows:
             owner = row.get("user_id")
-            target = row.get("member_id")
-            if owner is None or target is None:
+            if owner is None:
                 continue
             owner = int(owner)
             # Registered members use their real user ID. Manual/unregistered
@@ -2464,9 +2455,8 @@ def _build_family_graph(uid, max_hops=5):
             target_raw = row.get("member_id")
             target = int(target_raw) if target_raw is not None else f"manual:{int(row['id'])}"
             rel = normalize_relation(row.get("relation", ""))
-            if not rel:
+            if not rel or owner == target:
                 continue
-
             if target not in people:
                 people[target] = {
                     "uid": target,
@@ -2529,11 +2519,8 @@ def _build_family_graph(uid, max_hops=5):
     def add_edge(source, target, kind, label):
         if source == target:
             return
-        if kind == "spouse":
-            # IDs can be integers (registered) or manual:<link_id> strings.
-            # Sort by string form only for deterministic undirected spouse keys.
-            a_key, b_key = sorted((str(source), str(target)))
-            key = ("spouse", a_key, b_key)
+        if kind in {"spouse", "sibling", "relative"}:
+            key = (kind, *sorted((str(source), str(target))))
         else:
             key = (kind, source, target)
         if key in edge_keys:
@@ -2558,6 +2545,8 @@ def _build_family_graph(uid, max_hops=5):
             add_edge(b, a, "parent", rel)
         elif rel in {"Brother", "Sister", "Stepbrother", "Stepsister"}:
             add_edge(a, b, "sibling", rel)
+        else:
+            add_edge(a, b, "relative", rel)
 
     # If two people have the same recorded parent, they are siblings even when
     # no explicit Brother/Sister link was stored between them. This is derived
@@ -2621,16 +2610,19 @@ def _build_family_graph(uid, max_hops=5):
                     "Paternal Aunt": "Paternal Aunt",
                 }
                 candidate = sibling_map.get(base)
-            elif rel in child_rels:
-                if base in {"Father", "Mother", "Paternal Uncle", "Paternal Aunt",
-                            "Maternal Uncle", "Maternal Aunt"}:
-                    candidate = "Child"
-            elif rel in parent_rels:
-                if base == "Father":
-                    candidate = "Paternal Grandfather"
-                elif base == "Mother":
-                    candidate = "Maternal Grandfather"
-
+            elif rel in {"Son", "Daughter"}:
+                if base in {"Father", "Mother"}:
+                    candidate = "Brother" if rel == "Son" else "Sister"
+                elif base in {"Paternal Uncle", "Elder Paternal Uncle", "Paternal Aunt",
+                              "Maternal Uncle", "Maternal Aunt"}:
+                    candidate = "Cousin"
+                elif base in {"Brother", "Sister"}:
+                    candidate = "Nephew" if rel == "Son" else "Niece"
+                elif base in {"Son", "Daughter"}:
+                    candidate = "Grandson" if rel == "Son" else "Granddaughter"
+            elif rel in {"Father", "Mother"} and base in {"Father", "Mother"}:
+                side = "Paternal" if base == "Father" else "Maternal"
+                candidate = side + (" Grandfather" if rel == "Father" else " Grandmother")
             if candidate and b not in relation_labels:
                 relation_labels[b] = candidate
                 changed = True
@@ -2654,13 +2646,11 @@ def _build_family_graph(uid, max_hops=5):
     def connect(a, b, delta):
         adjacency.setdefault(a, []).append((b, delta))
 
-    for e in edges:
-        if e["kind"] == "parent":
-            connect(e["source"], e["target"], 1)
-            connect(e["target"], e["source"], -1)
-        elif e["kind"] in {"spouse", "sibling"}:
-            connect(e["source"], e["target"], 0)
-            connect(e["target"], e["source"], 0)
+    # A grandparent spans two generations. Only explicit links determine depth.
+    for e in raw_edges:
+        delta = RELATION_GEN.get(e["relation"], 0)
+        connect(e["source"], e["target"], delta)
+        connect(e["target"], e["source"], -delta)
 
     while queue:
         cur = queue.pop(0)
@@ -2725,7 +2715,7 @@ def _family_tree_tab(uid):
             "relation": n["relation"],
             "level": n["level"],
             "age": n["age"],
-            "photo": n["photo"],
+            "photo": n["photo"] if show_photos else "",
             "city": n["city"],
             "occupation": n["occupation"],
             "self": n["isSelf"],
@@ -2742,8 +2732,8 @@ def _family_tree_tab(uid):
             "arrows": "to" if e["kind"] == "parent" else "",
         })
 
-    nodes_json = json.dumps(node_items, ensure_ascii=False)
-    edges_json = json.dumps(edge_items, ensure_ascii=False)
+    nodes_json = json.dumps(node_items, ensure_ascii=False).replace("<", r"\u003c")
+    edges_json = json.dumps(edge_items, ensure_ascii=False).replace("<", r"\u003c")
     zoom_val = zoom / 100.0
     photos_js = "true" if show_photos else "false"
 
@@ -2801,7 +2791,9 @@ const visNodes = new vis.DataSet(rawNodes.map(n => {
     id:n.id,
     label:n.label + "\\n" + title.toUpperCase(),
     level:n.level,
-    shape:'box',
+    shape:showPhotos && n.photo ? 'circularImage' : 'box',
+    image:showPhotos && n.photo ? n.photo : undefined,
+    size:30,
     margin:{top:11,right:13,bottom:11,left:13},
     widthConstraint:{minimum:175,maximum:205},
     heightConstraint:{minimum:70},
@@ -2834,6 +2826,13 @@ const visEdges = new vis.DataSet(rawEdges.map(e => {
       smooth:{type:'curvedCW',roundness:0.12},
       label:'spouse',
       font:{size:8,color:'#A47C21',background:'#FAF7F2'}
+    };
+  }
+  if(e.kind === 'relative'){
+    return {
+      id:e.id, from:e.from, to:e.to, label:e.label,
+      color:{color:'#9275BC'}, dashes:[3,5], arrows:'',
+      font:{size:10,background:'#FAF7F2'}
     };
   }
   if(e.kind === 'sibling'){
@@ -2888,7 +2887,7 @@ const network = new vis.Network(container,{nodes:visNodes,edges:visEdges},{
 });
 
 network.once('afterDrawing',()=>{
-  network.moveTo({scale:Math.max(0.35,Math.min(1.25,zoom)),animation:false});
+  network.moveTo({scale:zoom,animation:false});
 });
 
 const tip=document.getElementById('tip');
@@ -2896,7 +2895,7 @@ network.on('hoverNode',params=>{
   const n=rawNodes.find(x=>x.id===String(params.node));
   if(!n)return;
   tip.innerHTML =
-    '<div class="tiprel">'+(n.relation||'Family Member')+'</div>'+
+    '<div class="tiprel">'+escapeHtml(n.relation||'Family Member')+'</div>'+
     '<div class="tipname">'+escapeHtml(n.label)+'</div>'+
     (n.age!=null?'<div class="tiprow">Age '+n.age+'</div>':'')+
     (n.city?'<div class="tiprow">'+escapeHtml(n.city)+'</div>':'')+
@@ -2915,7 +2914,7 @@ network.on('click',params=>{
     const n=rawNodes.find(x=>x.id===String(params.nodes[0]));
     if(n){
       tip.innerHTML =
-        '<div class="tiprel">'+(n.relation||'Family Member')+'</div>'+
+        '<div class="tiprel">'+escapeHtml(n.relation||'Family Member')+'</div>'+
         '<div class="tipname">'+escapeHtml(n.label)+'</div>'+
         (n.age!=null?'<div class="tiprow">Age '+n.age+'</div>':'')+
         (n.city?'<div class="tiprow">'+escapeHtml(n.city)+'</div>':'')+
@@ -2935,10 +2934,10 @@ function escapeHtml(v){
 </body>
 </html>"""
 
-    tree_html = tree_html.replace("__NODES__", nodes_json)
-    tree_html = tree_html.replace("__EDGES__", edges_json)
-    tree_html = tree_html.replace("__ZOOM__", str(zoom_val))
-    tree_html = tree_html.replace("__PHOTOS__", photos_js)
+    values = {"NODES": nodes_json, "EDGES": edges_json,
+              "ZOOM": str(zoom_val), "PHOTOS": photos_js}
+    tree_html = re.sub(r"__(NODES|EDGES|ZOOM|PHOTOS)__",
+                       lambda match: values[match.group(1)], tree_html)
 
     components.html(tree_html, height=720, scrolling=False)
 
